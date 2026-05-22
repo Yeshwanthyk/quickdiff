@@ -16,7 +16,7 @@ use ratatui::prelude::*;
 
 use quickdiff::cli::run_comments_command;
 use quickdiff::core::{
-    ConfigOverrides, DiffSource, RepoRoot, VcsPreference, load_preferences,
+    ConfigOverrides, DiffSource, PRTarget, RepoRoot, VcsPreference, load_preferences,
     looks_like_unified_diff, read_stdin_text,
 };
 use quickdiff::ui::{App, handle_input, render};
@@ -45,9 +45,9 @@ struct Cli {
     #[arg(short = 't', long = "theme", value_name = "THEME")]
     theme: Option<String>,
 
-    /// Browse and review GitHub pull requests (optionally specify PR number)
-    #[arg(long = "pr", value_name = "NUMBER")]
-    pr: Option<Option<u32>>,
+    /// Browse and review GitHub pull requests (optionally specify PR number or URL)
+    #[arg(long = "pr", value_name = "TARGET")]
+    pr: Option<Option<String>>,
 
     /// Read unified diff from stdin and render in TUI (pager mode)
     #[arg(long = "stdin")]
@@ -69,6 +69,11 @@ fn parse_vcs_preference(s: &str) -> Result<VcsPreference, String> {
         "auto" => Ok(VcsPreference::Auto),
         _ => Err(format!("invalid VCS type '{}', expected: git, jj, auto", s)),
     }
+}
+
+enum StartupPR {
+    Picker,
+    Target(PRTarget),
 }
 
 /// RAII guard for terminal state. Restores terminal on drop (including panic).
@@ -197,21 +202,30 @@ fn main() -> ExitCode {
     // Determine diff source
     let source = parse_diff_source(&cli);
 
-    // Handle --pr flag
-    let pr_number = match cli.pr {
-        Some(Some(n)) => Some(n), // --pr 123
-        Some(None) => Some(0),    // --pr (picker mode, 0 = open picker)
-        None => None,             // no flag
+    let pr_selection = match parse_pr_selection(cli.pr.as_ref()) {
+        Ok(selection) => selection,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return ExitCode::from(2);
+        }
     };
 
     // Run TUI
     let vcs = cli.vcs.unwrap_or(VcsPreference::Auto);
-    match run_tui(source, cli.file, cli.theme, pr_number, vcs) {
+    match run_tui(source, cli.file, cli.theme, pr_selection, vcs) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Error: {}", e);
             ExitCode::from(1)
         }
+    }
+}
+
+fn parse_pr_selection(pr: Option<&Option<String>>) -> Result<Option<StartupPR>, String> {
+    match pr {
+        Some(Some(target)) => PRTarget::parse(target).map(|target| Some(StartupPR::Target(target))),
+        Some(None) => Ok(Some(StartupPR::Picker)),
+        None => Ok(None),
     }
 }
 
@@ -636,7 +650,7 @@ fn run_tui(
     source: DiffSource,
     file_filter: Option<String>,
     theme: Option<String>,
-    pr_number: Option<u32>,
+    pr_selection: Option<StartupPR>,
     vcs: VcsPreference,
 ) -> Result<()> {
     // Set panic hook to ensure terminal cleanup
@@ -665,7 +679,7 @@ fn run_tui(
     source.apply_defaults(repo.working_copy_parent_ref());
     validate_source_inputs(&source)?;
 
-    if repo.is_jj() && pr_number.is_some() {
+    if repo.is_jj() && pr_selection.is_some() {
         eprintln!("Error: PR mode requires a git repository");
         std::process::exit(1);
     }
@@ -684,28 +698,20 @@ fn run_tui(
     }
 
     // Handle PR mode initialization
-    if let Some(n) = pr_number {
-        if n == 0 {
-            // Open PR picker
-            app.open_pr_picker();
-        } else {
-            // Load specific PR
-            if !quickdiff::core::is_gh_available() {
-                eprintln!("Error: GitHub CLI not available. Run 'gh auth login'");
-                std::process::exit(1);
-            }
-            match quickdiff::core::list_prs(repo.path(), quickdiff::core::PRFilter::All) {
-                Ok(prs) => {
-                    if let Some(pr) = prs.into_iter().find(|p| p.number == n) {
-                        app.load_pr(pr);
-                    } else {
-                        eprintln!("Error: PR #{} not found", n);
+    if let Some(selection) = pr_selection {
+        match selection {
+            StartupPR::Picker => app.open_pr_picker(),
+            StartupPR::Target(target) => {
+                if !quickdiff::core::is_gh_available() {
+                    eprintln!("Error: GitHub CLI not available. Run 'gh auth login'");
+                    std::process::exit(1);
+                }
+                match quickdiff::core::get_pr(repo.path(), &target) {
+                    Ok(pr) => app.load_pr(pr),
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
                         std::process::exit(1);
                     }
-                }
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    std::process::exit(1);
                 }
             }
         }

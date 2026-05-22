@@ -272,7 +272,7 @@ impl App {
 
         if !self.send_pr_request(PrRequest::LoadDiff {
             id,
-            pr_number: pr.number,
+            target: pr.target(),
         }) {
             self.worker.pending_pr_load_id = None;
             self.worker.pending_pr = None;
@@ -329,9 +329,10 @@ impl App {
         };
 
         let pr_number = pr.number;
+        let target = pr.target();
         let repo_path = self.repo.path().to_path_buf();
 
-        match open_pr_in_browser(&repo_path, pr_number) {
+        match open_pr_in_browser(&repo_path, &target) {
             Ok(()) => {
                 self.ui.status = Some(format!("Opened PR #{} in browser", pr_number));
                 self.ui.error = None;
@@ -403,6 +404,7 @@ impl App {
         };
 
         let pr_number = pr.number;
+        let target = pr.target();
         let repo_path = self.repo.path().to_path_buf();
 
         let result = match self.pr.action_type {
@@ -412,7 +414,7 @@ impl App {
                 } else {
                     Some(self.pr.action_text.as_str())
                 };
-                approve_pr(&repo_path, pr_number, body)
+                approve_pr(&repo_path, &target, body)
             }
             Some(PRActionType::Comment) => {
                 if self.pr.action_text.trim().is_empty() {
@@ -420,7 +422,7 @@ impl App {
                     self.ui.dirty = true;
                     return;
                 }
-                comment_pr(&repo_path, pr_number, &self.pr.action_text)
+                comment_pr(&repo_path, &target, &self.pr.action_text)
             }
             Some(PRActionType::RequestChanges) => {
                 if self.pr.action_text.trim().is_empty() {
@@ -428,7 +430,7 @@ impl App {
                     self.ui.dirty = true;
                     return;
                 }
-                request_changes_pr(&repo_path, pr_number, &self.pr.action_text)
+                request_changes_pr(&repo_path, &target, &self.pr.action_text)
             }
             None => {
                 self.cancel_pr_action();

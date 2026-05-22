@@ -8,6 +8,8 @@ use thiserror::Error;
 
 /// Maximum diff size to load (50 MiB). Matches repo::MAX_FILE_SIZE.
 pub const MAX_DIFF_SIZE: usize = 50 * 1024 * 1024;
+const PR_JSON_FIELDS: &str =
+    "number,title,headRefName,baseRefName,author,additions,deletions,changedFiles,isDraft";
 
 /// Errors from GitHub CLI operations.
 #[derive(Debug, Error)]
@@ -45,6 +47,52 @@ pub enum PRFilter {
     ReviewRequested,
 }
 
+/// A pull request selector accepted by the GitHub CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PRTarget {
+    /// PR number in the current repository.
+    Number(u32),
+    /// Full GitHub pull request URL.
+    Url(String),
+}
+
+impl PRTarget {
+    /// Parse a CLI PR target.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let value = value.trim();
+        if let Ok(number) = value.parse::<u32>() {
+            if number == 0 {
+                return Err("PR number must be greater than zero".to_string());
+            }
+            return Ok(Self::Number(number));
+        }
+
+        if is_github_pr_url(value) {
+            return Ok(Self::Url(value.to_string()));
+        }
+
+        Err(format!(
+            "invalid PR target '{}', expected a PR number or https://github.com/<owner>/<repo>/pull/<number>",
+            value
+        ))
+    }
+
+    fn as_arg(&self) -> String {
+        match self {
+            Self::Number(number) => number.to_string(),
+            Self::Url(url) => url.clone(),
+        }
+    }
+}
+
+fn is_github_pr_url(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    parts.len() == 4 && parts[2] == "pull" && parts[3].parse::<u32>().is_ok()
+}
+
 /// PR author info.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PRAuthor {
@@ -75,6 +123,16 @@ pub struct PullRequest {
     /// Whether this is a draft PR.
     #[serde(default)]
     pub is_draft: bool,
+    /// Selector used to load this PR, when known.
+    #[serde(skip)]
+    pub target: Option<PRTarget>,
+}
+
+impl PullRequest {
+    /// Return the selector to use for subsequent PR operations.
+    pub fn target(&self) -> PRTarget {
+        self.target.clone().unwrap_or(PRTarget::Number(self.number))
+    }
 }
 
 /// Check if `gh` CLI is available and authenticated.
@@ -91,14 +149,7 @@ pub fn list_prs(
     repo_path: &std::path::Path,
     filter: PRFilter,
 ) -> Result<Vec<PullRequest>, GhError> {
-    let mut args = vec![
-        "pr",
-        "list",
-        "--state",
-        "open",
-        "--json",
-        "number,title,headRefName,baseRefName,author,additions,deletions,changedFiles,isDraft",
-    ];
+    let mut args = vec!["pr", "list", "--state", "open", "--json", PR_JSON_FIELDS];
 
     match filter {
         PRFilter::All => {}
@@ -129,14 +180,44 @@ pub fn list_prs(
         serde_json::from_slice(&output.stdout).map_err(|e| GhError::ParseError(e.to_string()))?;
 
     // Filter out drafts
-    Ok(prs.into_iter().filter(|pr| !pr.is_draft).collect())
+    Ok(prs
+        .into_iter()
+        .filter(|pr| !pr.is_draft)
+        .map(|mut pr| {
+            pr.target = Some(PRTarget::Number(pr.number));
+            pr
+        })
+        .collect())
+}
+
+/// Get metadata for a specific PR.
+pub fn get_pr(repo_path: &std::path::Path, target: &PRTarget) -> Result<PullRequest, GhError> {
+    let target_arg = target.as_arg();
+    let output = Command::new("gh")
+        .args(["pr", "view", &target_arg, "--json", PR_JSON_FIELDS])
+        .current_dir(repo_path)
+        .output()?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("auth") || stderr.contains("login") {
+            return Err(GhError::NotAvailable);
+        }
+        return Err(GhError::ApiError(stderr.trim().to_string()));
+    }
+
+    let mut pr: PullRequest =
+        serde_json::from_slice(&output.stdout).map_err(|e| GhError::ParseError(e.to_string()))?;
+    pr.target = Some(target.clone());
+    Ok(pr)
 }
 
 /// Get the unified diff for a PR.
 /// Returns error if diff exceeds `MAX_DIFF_SIZE`.
-pub fn get_pr_diff(repo_path: &std::path::Path, pr_number: u32) -> Result<String, GhError> {
+pub fn get_pr_diff(repo_path: &std::path::Path, target: &PRTarget) -> Result<String, GhError> {
+    let target_arg = target.as_arg();
     let mut child = Command::new("gh")
-        .args(["pr", "diff", &pr_number.to_string()])
+        .args(["pr", "diff", &target_arg])
         .current_dir(repo_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -189,11 +270,11 @@ pub fn get_pr_diff(repo_path: &std::path::Path, pr_number: u32) -> Result<String
 /// Approve a PR.
 pub fn approve_pr(
     repo_path: &std::path::Path,
-    pr_number: u32,
+    target: &PRTarget,
     body: Option<&str>,
 ) -> Result<(), GhError> {
-    let pr_num_str = pr_number.to_string();
-    let mut args = vec!["pr", "review", &pr_num_str, "--approve"];
+    let target_arg = target.as_arg();
+    let mut args = vec!["pr", "review", &target_arg, "--approve"];
 
     let body_owned;
     if let Some(b) = body {
@@ -216,10 +297,14 @@ pub fn approve_pr(
 }
 
 /// Add a comment review to a PR.
-pub fn comment_pr(repo_path: &std::path::Path, pr_number: u32, body: &str) -> Result<(), GhError> {
-    let pr_num_str = pr_number.to_string();
+pub fn comment_pr(
+    repo_path: &std::path::Path,
+    target: &PRTarget,
+    body: &str,
+) -> Result<(), GhError> {
+    let target_arg = target.as_arg();
     let output = Command::new("gh")
-        .args(["pr", "review", &pr_num_str, "--comment", "-b", body])
+        .args(["pr", "review", &target_arg, "--comment", "-b", body])
         .current_dir(repo_path)
         .output()?;
 
@@ -234,12 +319,12 @@ pub fn comment_pr(repo_path: &std::path::Path, pr_number: u32, body: &str) -> Re
 /// Request changes on a PR.
 pub fn request_changes_pr(
     repo_path: &std::path::Path,
-    pr_number: u32,
+    target: &PRTarget,
     body: &str,
 ) -> Result<(), GhError> {
-    let pr_num_str = pr_number.to_string();
+    let target_arg = target.as_arg();
     let output = Command::new("gh")
-        .args(["pr", "review", &pr_num_str, "--request-changes", "-b", body])
+        .args(["pr", "review", &target_arg, "--request-changes", "-b", body])
         .current_dir(repo_path)
         .output()?;
 
@@ -252,10 +337,10 @@ pub fn request_changes_pr(
 }
 
 /// Open a PR in the browser.
-pub fn open_pr_in_browser(repo_path: &std::path::Path, pr_number: u32) -> Result<(), GhError> {
-    let pr_num_str = pr_number.to_string();
+pub fn open_pr_in_browser(repo_path: &std::path::Path, target: &PRTarget) -> Result<(), GhError> {
+    let target_arg = target.as_arg();
     let output = Command::new("gh")
-        .args(["pr", "view", &pr_num_str, "--web"])
+        .args(["pr", "view", &target_arg, "--web"])
         .current_dir(repo_path)
         .output()?;
 
@@ -274,5 +359,26 @@ mod tests {
     #[test]
     fn pr_filter_default_is_all() {
         assert_eq!(PRFilter::default(), PRFilter::All);
+    }
+
+    #[test]
+    fn pr_target_parses_number() {
+        assert_eq!(PRTarget::parse("19299"), Ok(PRTarget::Number(19299)));
+    }
+
+    #[test]
+    fn pr_target_parses_url() {
+        assert_eq!(
+            PRTarget::parse("https://github.com/getresq/fullstack/pull/19299"),
+            Ok(PRTarget::Url(
+                "https://github.com/getresq/fullstack/pull/19299".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn pr_target_rejects_non_pr_target() {
+        assert!(PRTarget::parse("getresq/fullstack#19299").is_err());
+        assert!(PRTarget::parse("0").is_err());
     }
 }

@@ -9,8 +9,8 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::core::{
-    DiffSource, FileChangeKind, RepoRoot, diff_source_display, get_pr_diff, list_changed_files,
-    parse_unified_diff,
+    DiffSource, FileChangeKind, PRTarget, RepoRoot, diff_source_display, get_pr_diff,
+    list_changed_files, parse_unified_diff,
 };
 
 /// Review data for web template rendering.
@@ -155,9 +155,8 @@ fn build_git_patch(
                 "web export does not support file-compare sources yet"
             ));
         }
-        DiffSource::PullRequest { number, .. } => {
-            get_pr_diff(base, *number).map_err(|e| anyhow::anyhow!(e.to_string()))?
-        }
+        DiffSource::PullRequest { number, .. } => get_pr_diff(base, &PRTarget::Number(*number))
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
     };
 
     patch = append_untracked(repo, patch)?;

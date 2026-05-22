@@ -4,8 +4,8 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use crate::core::{
-    ChangedFile, DiffResult, DiffSource, PRFilter, PullRequest, RepoRoot, TextBuffer, get_pr_diff,
-    list_prs, load_diff_contents,
+    ChangedFile, DiffResult, DiffSource, PRFilter, PRTarget, PullRequest, RepoRoot, TextBuffer,
+    get_pr_diff, list_prs, load_diff_contents,
 };
 
 #[derive(Debug, Clone)]
@@ -158,7 +158,7 @@ fn compute_diff_payload(repo: &RepoRoot, req: DiffLoadRequest) -> DiffLoadRespon
 #[derive(Debug, Clone)]
 pub(crate) enum PrRequest {
     List { id: u64, filter: PRFilter },
-    LoadDiff { id: u64, pr_number: u32 },
+    LoadDiff { id: u64, target: PRTarget },
 }
 
 #[derive(Debug)]
@@ -255,7 +255,7 @@ fn compute_pr_response(repo: &RepoRoot, req: PrRequest) -> PrResponse {
                 message: e.to_string(),
             },
         },
-        PrRequest::LoadDiff { id, pr_number } => match get_pr_diff(repo.path(), pr_number) {
+        PrRequest::LoadDiff { id, target } => match get_pr_diff(repo.path(), &target) {
             Ok(diff) => PrResponse::Diff { id, diff },
             Err(e) => PrResponse::DiffError {
                 id,

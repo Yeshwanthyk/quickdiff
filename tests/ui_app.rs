@@ -1,5 +1,5 @@
 use git2::{IndexAddOption, Repository, Signature};
-use quickdiff::core::{DiffSource, RepoRoot, VcsPreference, ViewPreferences};
+use quickdiff::core::{DiffSource, PRTarget, RepoRoot, VcsPreference, ViewPreferences};
 use quickdiff::ui::{App, DiffPaneMode, Focus, Mode};
 use std::fs;
 use std::path::Path;
@@ -165,6 +165,12 @@ impl GhFixture {
         std::fs::write(path, patch).unwrap();
     }
 
+    fn write_pr_view(&self, number: u32, value: serde_json::Value) {
+        let path = self.dir.path().join(format!("view_{}.json", number));
+        let content = serde_json::to_string(&value).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
     fn log_lines(&self) -> Vec<String> {
         let content = std::fs::read_to_string(&self.log_path).unwrap_or_default();
         content
@@ -218,7 +224,8 @@ case "$CMD" in
         exit 0
         ;;
       diff)
-        PRNUM="${1:-}"
+        TARGET="${1:-}"
+        PRNUM="${TARGET##*/}"
         cat "$BASE/diff_${PRNUM}.patch"
         exit 0
         ;;
@@ -229,8 +236,18 @@ case "$CMD" in
         exit 0
         ;;
       view)
-        PRNUM="${1:-}"
-        echo "view ${PRNUM}" >> "$LOG"
+        TARGET="${1:-}"
+        shift || true
+        PRNUM="${TARGET##*/}"
+        if [[ "${1:-}" == "--json" ]]; then
+          cat "$BASE/view_${PRNUM}.json"
+          exit 0
+        fi
+        if [[ "$#" -gt 0 ]]; then
+          echo "view ${TARGET} $*" >> "$LOG"
+        else
+          echo "view ${TARGET}" >> "$LOG"
+        fi
         exit 0
         ;;
     esac
@@ -631,6 +648,114 @@ fn pr_actions_issue_commands() {
             "review 9 --approve",
             "review 9 --comment -b thanks",
             "review 9 --request-changes -b redo"
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pr_url_target_loads_diff_without_list() {
+    const URL: &str = "https://github.com/getresq/fullstack/pull/19299";
+    let harness = RepoHarness::new();
+    let gh = GhFixture::new();
+    gh.write_pr_view(
+        19299,
+        json!({
+            "number": 19299,
+            "title": "Cross repo PR",
+            "headRefName": "feature/url",
+            "baseRefName": "master",
+            "author": {"login": "carol"},
+            "additions": 1,
+            "deletions": 1,
+            "changedFiles": 1,
+            "isDraft": true
+        }),
+    );
+    gh.write_diff(
+        19299,
+        r#"diff --git a/src/url.rs b/src/url.rs
+--- a/src/url.rs
++++ b/src/url.rs
+@@ -1 +1 @@
+-old
++new
+"#,
+    );
+
+    let target = PRTarget::Url(URL.to_string());
+    let pr = quickdiff::core::get_pr(harness.repo.path(), &target).unwrap();
+    assert_eq!(pr.number, 19299);
+    assert_eq!(pr.target, Some(target));
+
+    let mut app = harness.app();
+    app.load_pr(pr);
+    wait_for_pr_loaded(&mut app);
+
+    assert!(matches!(
+        app.source,
+        DiffSource::PullRequest { number: 19299, .. }
+    ));
+    assert_eq!(app.files.len(), 1);
+    assert_eq!(app.files[0].path.as_str(), "src/url.rs");
+    assert!(app.diff.is_some());
+    assert!(gh.log_lines().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn pr_url_target_survives_review_and_open_actions() {
+    const URL: &str = "https://github.com/getresq/fullstack/pull/19299";
+    let harness = RepoHarness::new();
+    let gh = GhFixture::new();
+    gh.write_pr_view(
+        19299,
+        json!({
+            "number": 19299,
+            "title": "Review URL PR",
+            "headRefName": "feature/url-review",
+            "baseRefName": "master",
+            "author": {"login": "dana"},
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 1,
+            "isDraft": false
+        }),
+    );
+    gh.write_diff(
+        19299,
+        r#"diff --git a/docs/url.md b/docs/url.md
+--- a/docs/url.md
++++ b/docs/url.md
+@@ -1 +1,2 @@
+ title
++body
+"#,
+    );
+
+    let target = PRTarget::Url(URL.to_string());
+    let pr = quickdiff::core::get_pr(harness.repo.path(), &target).unwrap();
+    let mut app = harness.app();
+    app.load_pr(pr);
+    wait_for_pr_loaded(&mut app);
+
+    app.open_pr_in_browser();
+    app.start_pr_approve();
+    app.submit_pr_action();
+    app.start_pr_comment();
+    app.pr.action_text = "looks good".into();
+    app.submit_pr_action();
+    app.start_pr_request_changes();
+    app.pr.action_text = "needs fix".into();
+    app.submit_pr_action();
+
+    assert_eq!(
+        gh.log_lines(),
+        vec![
+            format!("view {} --web", URL),
+            format!("review {} --approve", URL),
+            format!("review {} --comment -b looks good", URL),
+            format!("review {} --request-changes -b needs fix", URL),
         ]
     );
 }
