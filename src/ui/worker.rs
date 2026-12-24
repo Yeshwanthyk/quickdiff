@@ -1,4 +1,4 @@
-//! Background worker for loading file content and computing diffs.
+//! Background worker for loading file content, computing diffs, and highlighting.
 
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
@@ -7,6 +7,7 @@ use crate::core::{
     ChangedFile, DiffResult, DiffSource, PRFilter, PRTarget, PullRequest, RepoRoot, TextBuffer,
     get_pr_diff, list_prs, load_diff_contents,
 };
+use crate::highlight::{FileHighlightCache, HighlighterCache, LanguageId, ScopeInfo, query_scopes};
 
 #[derive(Debug, Clone)]
 pub(crate) struct DiffLoadRequest {
@@ -14,6 +15,40 @@ pub(crate) struct DiffLoadRequest {
     pub source: DiffSource,
     pub cached_merge_base: Option<String>,
     pub file: ChangedFile,
+    pub lang: LanguageId,
+}
+
+/// Highlights and scopes for both sides of a diff. Empty for binary files.
+#[derive(Debug, Default)]
+pub(crate) struct DiffSyntax {
+    pub old_scopes: Vec<ScopeInfo>,
+    pub new_scopes: Vec<ScopeInfo>,
+    pub old_highlights: FileHighlightCache,
+    pub new_highlights: FileHighlightCache,
+}
+
+impl DiffSyntax {
+    fn compute(
+        highlighters: &HighlighterCache,
+        lang: LanguageId,
+        old_buffer: &TextBuffer,
+        new_buffer: &TextBuffer,
+    ) -> Self {
+        let old_source = String::from_utf8_lossy(old_buffer.as_bytes());
+        let new_source = String::from_utf8_lossy(new_buffer.as_bytes());
+        let mut syntax = Self {
+            old_scopes: query_scopes(lang, &old_source),
+            new_scopes: query_scopes(lang, &new_source),
+            ..Self::default()
+        };
+        syntax
+            .old_highlights
+            .compute(highlighters, lang, &old_source);
+        syntax
+            .new_highlights
+            .compute(highlighters, lang, &new_source);
+        syntax
+    }
 }
 
 #[derive(Debug)]
@@ -23,6 +58,7 @@ pub(crate) enum DiffLoadResponse {
         old_buffer: TextBuffer,
         new_buffer: TextBuffer,
         diff: Option<DiffResult>,
+        syntax: Box<DiffSyntax>,
         is_binary: bool,
     },
     Error {
@@ -80,12 +116,13 @@ fn worker_loop(
     request_rx: Receiver<DiffLoadRequest>,
     response_tx: Sender<DiffLoadResponse>,
 ) {
+    let highlighters = HighlighterCache::new();
     while let Ok(req) = request_rx.recv() {
         let req = drain_latest_request(req, &request_rx);
 
         let id = req.id;
         let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            compute_diff_payload(&repo, req)
+            compute_diff_payload(&repo, &highlighters, req)
         })) {
             Ok(resp) => resp,
             Err(panic) => {
@@ -116,13 +153,18 @@ fn drain_latest_request(
     req
 }
 
-fn compute_diff_payload(repo: &RepoRoot, req: DiffLoadRequest) -> DiffLoadResponse {
+fn compute_diff_payload(
+    repo: &RepoRoot,
+    highlighters: &HighlighterCache,
+    req: DiffLoadRequest,
+) -> DiffLoadResponse {
     let _timer = crate::metrics::Timer::start("diff_worker_load");
     let DiffLoadRequest {
         id,
         source,
         cached_merge_base,
         file,
+        lang,
     } = req;
 
     let (old_bytes, new_bytes) =
@@ -140,10 +182,13 @@ fn compute_diff_payload(repo: &RepoRoot, req: DiffLoadRequest) -> DiffLoadRespon
     let new_buffer = TextBuffer::new(&new_bytes);
 
     let is_binary = old_buffer.is_binary() || new_buffer.is_binary();
-    let diff = if is_binary {
-        None
+    let (diff, syntax) = if is_binary {
+        (None, DiffSyntax::default())
     } else {
-        Some(DiffResult::compute(&old_buffer, &new_buffer))
+        (
+            Some(DiffResult::compute(&old_buffer, &new_buffer)),
+            DiffSyntax::compute(highlighters, lang, &old_buffer, &new_buffer),
+        )
     };
 
     DiffLoadResponse::Loaded {
@@ -151,6 +196,7 @@ fn compute_diff_payload(repo: &RepoRoot, req: DiffLoadRequest) -> DiffLoadRespon
         old_buffer,
         new_buffer,
         diff,
+        syntax: Box::new(syntax),
         is_binary,
     }
 }
@@ -279,6 +325,7 @@ mod tests {
                 crate::core::RelPath::new("src/main.rs"),
                 crate::core::FileChangeKind::Modified,
             ),
+            lang: LanguageId::Rust,
         }
     }
 
@@ -294,5 +341,33 @@ mod tests {
         let latest = drain_latest_request(first, &rx);
 
         assert_eq!(latest.id, 3);
+    }
+
+    #[test]
+    fn syntax_covers_both_sides() {
+        let old_buffer = TextBuffer::new(b"fn before() {}\n");
+        let new_buffer = TextBuffer::new(b"\nfn after() {}\n");
+
+        let syntax = DiffSyntax::compute(
+            &HighlighterCache::new(),
+            LanguageId::Rust,
+            &old_buffer,
+            &new_buffer,
+        );
+
+        assert_eq!(syntax.old_scopes[0].name, "before");
+        assert_eq!(syntax.new_scopes[0].name, "after");
+        assert!(
+            syntax
+                .old_highlights
+                .line_spans(0)
+                .is_some_and(|spans| !spans.is_empty())
+        );
+        assert!(
+            syntax
+                .new_highlights
+                .line_spans(1)
+                .is_some_and(|spans| !spans.is_empty())
+        );
     }
 }

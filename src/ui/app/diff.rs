@@ -3,7 +3,7 @@ use std::sync::mpsc::TrySendError;
 use super::super::worker::{DiffLoadRequest, DiffLoadResponse};
 use super::{App, DiffPaneMode, DiffSource, DiffViewMode};
 use crate::core::{CommentStore, DiffResult, FileCommentStore, RenderRow, Selector};
-use crate::highlight::{LanguageId, query_scopes};
+use crate::highlight::LanguageId;
 use crate::ui::windowing::visible_range;
 
 impl App {
@@ -92,6 +92,7 @@ impl App {
             source: self.source.clone(),
             cached_merge_base: self.cached_merge_base.clone(),
             file: file.clone(),
+            lang: self.current_lang,
         };
 
         if !self.enqueue_diff_request(req) {
@@ -151,6 +152,7 @@ impl App {
                     old_buffer,
                     new_buffer,
                     diff,
+                    syntax,
                     is_binary,
                 } => {
                     if self.worker.pending_request_id != Some(id) {
@@ -162,8 +164,8 @@ impl App {
                     self.ui.error = None;
 
                     self.is_binary = is_binary;
-                    self.old_buffer = Some(old_buffer.clone());
-                    self.new_buffer = Some(new_buffer.clone());
+                    self.old_buffer = Some(old_buffer);
+                    self.new_buffer = Some(new_buffer);
                     self.diff = diff;
 
                     self.rebuild_view_rows();
@@ -175,22 +177,10 @@ impl App {
                         self.viewer.scroll_y = view_row;
                     }
 
-                    if !is_binary {
-                        let lang = self.current_lang;
-                        let old_str = String::from_utf8_lossy(old_buffer.as_bytes());
-                        let new_str = String::from_utf8_lossy(new_buffer.as_bytes());
-                        self.old_scopes = query_scopes(lang, old_str.as_ref());
-                        self.new_scopes = query_scopes(lang, new_str.as_ref());
-                        self.old_highlights
-                            .compute(&self.highlighter, lang, old_str.as_ref());
-                        self.new_highlights
-                            .compute(&self.highlighter, lang, new_str.as_ref());
-                    } else {
-                        self.old_scopes.clear();
-                        self.new_scopes.clear();
-                        self.old_highlights.clear();
-                        self.new_highlights.clear();
-                    }
+                    self.old_scopes = syntax.old_scopes;
+                    self.new_scopes = syntax.new_scopes;
+                    self.old_highlights = syntax.old_highlights;
+                    self.new_highlights = syntax.new_highlights;
 
                     self.refresh_current_file_comment_markers();
                     self.ui.dirty = true;
