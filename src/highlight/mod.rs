@@ -538,6 +538,7 @@ impl HighlighterCache {
 }
 
 /// Cached per-line highlights for a single file.
+#[derive(Debug)]
 pub struct FileHighlightCache {
     line_spans: Vec<Vec<StyledSpan>>,
 }
